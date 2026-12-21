@@ -266,7 +266,6 @@ class ImmichClient:
             api_key,
             json_body={
                 "albumIds": [album_id],
-                "type": "IMAGE",
                 "page": page,
                 "size": self._page_size,
             },

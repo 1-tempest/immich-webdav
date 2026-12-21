@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from dateutil.parser import isoparse
@@ -19,6 +20,31 @@ from immich_webdav.immich_client import ImmichAuthError, ImmichClient, content_t
 logger = logging.getLogger(__name__)
 
 _REALM = "immich-webdav"
+
+# Subfolder holding an album's videos; only present when it has any. Can't
+# collide with a photo, since every photo's virtual filename has an extension.
+VIDEO_DIR = "video"
+
+
+@dataclass(frozen=True, slots=True)
+class AlbumListing:
+    """An album's assets by virtual filename, split by the folder they appear in."""
+
+    photos: Mapping[str, dict]
+    videos: Mapping[str, dict]
+
+
+def _is_video(asset: dict) -> bool:
+    return asset.get("type") == "VIDEO"
+
+
+def _use_fullsize(asset: dict) -> bool:
+    """Whether to serve Immich's `fullsize` derivative instead of the original.
+
+    Never for video: its `fullsize` would be a still image. Videos are always
+    served as the original file.
+    """
+    return not _is_video(asset) and not is_web_supported(asset.get("originalMimeType"))
 
 
 def _auth_challenge(exc: ImmichAuthError) -> DAVError:
@@ -58,6 +84,15 @@ def _unique_name(base: str, used: set[str], unique_suffix: str) -> str:
 def _strip_extension(filename: str) -> str:
     stem, sep, _ext = filename.rpartition(".")
     return stem if sep else filename
+
+
+def _unique_filename(filename: str, used: set[str], asset_id: str) -> str:
+    """Like `_unique_name`, but keeps the extension last so a duplicate still opens."""
+    name = _sanitize(filename)
+    if name in used:
+        stem = _strip_extension(name)
+        name = f"{stem} [{asset_id}]{name[len(stem):]}"
+    return _unique_name(name, used, asset_id)
 
 
 def _parse_timestamp(value: Any) -> int | None:
@@ -137,7 +172,7 @@ class RootCollection(DAVCollection):
 
 
 class AlbumCollection(DAVCollection):
-    """One Immich album's image assets."""
+    """One Immich album: its photos, plus a `video` folder if it has any videos."""
 
     def __init__(
         self,
@@ -156,18 +191,18 @@ class AlbumCollection(DAVCollection):
         self._api_key = api_key
         self._album = album
 
-    def _asset_map(self) -> Mapping[str, dict]:
+    def _listing(self) -> AlbumListing:
         album_id = self._album["id"]
 
-        def load() -> tuple[dict[str, dict], Any]:
+        def load() -> tuple[AlbumListing, Any]:
             signature = self._client.get_album_signature(self._api_key, album_id)
-            return self._build_map(album_id), signature
+            return self._build_listing(album_id), signature
 
-        def refresh(previous: Any) -> tuple[dict[str, dict], Any] | None:
+        def refresh(previous: Any) -> tuple[AlbumListing, Any] | None:
             signature = self._client.get_album_signature(self._api_key, album_id)
             if signature == previous:
                 return None
-            return self._build_map(album_id), signature
+            return self._build_listing(album_id), signature
 
         # Stale-while-revalidate: a browse never waits for the album to be
         # re-fetched from Immich. Only the album's cheap (assetCount,
@@ -186,22 +221,33 @@ class AlbumCollection(DAVCollection):
         except ImmichAuthError as exc:
             raise _auth_challenge(exc) from exc
 
-    def _build_map(self, album_id: str) -> dict[str, dict]:
+    def _build_listing(self, album_id: str) -> AlbumListing:
         assets = self._client.list_album_assets(self._api_key, album_id)
-        used: set[str] = set()
-        result: dict[str, dict] = {}
+        photos: dict[str, dict] = {}
+        videos: dict[str, dict] = {}
+        used_photos: set[str] = set()
+        used_videos: set[str] = set()
         for asset in assets:
             asset_id = asset.get("id")
             if not isinstance(asset_id, str) or not asset_id:
                 continue
 
-            stem = _strip_extension(str(asset.get("originalFileName") or "Untitled Asset"))
-            ext = output_extension(asset.get("originalMimeType"))
-            name = _unique_name(f"{stem}{ext}", used, asset_id)
-            result[name] = asset
+            filename = str(asset.get("originalFileName") or "Untitled Asset")
+            if _is_video(asset):
+                if asset.get("visibility") == "hidden":
+                    continue  # the motion half of a Live Photo
+                # Served as the original file, so its own name is already right.
+                name = _unique_filename(filename, used_videos, asset_id)
+                videos[name] = asset
+            elif asset.get("type") == "IMAGE":
+                ext = output_extension(asset.get("originalMimeType"))
+                name = _unique_filename(
+                    f"{_strip_extension(filename)}{ext}", used_photos, asset_id
+                )
+                photos[name] = asset
 
-        self._prefetch_sizes(result.values())
-        return result
+        self._prefetch_sizes([*photos.values(), *videos.values()])
+        return AlbumListing(photos, videos)
 
     def _prefetch_sizes(self, assets) -> None:
         """Resolve every not-yet-known asset's exact byte size, so the PROPFIND
@@ -214,7 +260,7 @@ class AlbumCollection(DAVCollection):
         a one-time cost per album per SIZE_CACHE_TTL_SECONDS window.
         """
         specs = [
-            (asset["id"], not is_web_supported(asset.get("originalMimeType")))
+            (asset["id"], _use_fullsize(asset))
             for asset in assets
             if isinstance(asset.get("id"), str)
             and not isinstance(self._size_cache.get(asset["id"]), int)
@@ -227,10 +273,59 @@ class AlbumCollection(DAVCollection):
         self._size_cache.set_many(learned)
 
     def get_member_names(self) -> list[str]:
-        return sorted(self._asset_map())
+        listing = self._listing()
+        names = sorted(listing.photos)
+        if listing.videos:
+            names.append(VIDEO_DIR)
+        return names
 
     def get_member(self, name: str):
-        asset = self._asset_map().get(name)
+        listing = self._listing()
+        if name == VIDEO_DIR and listing.videos:
+            return VideoCollection(
+                join_uri(self.path, name),
+                self.environ,
+                self._client,
+                self._size_cache,
+                self._api_key,
+                listing.videos,
+            )
+        asset = listing.photos.get(name)
+        if asset is None:
+            return None
+        return ImmichAsset(
+            join_uri(self.path, name),
+            self.environ,
+            self._client,
+            self._size_cache,
+            self._api_key,
+            asset,
+        )
+
+
+class VideoCollection(DAVCollection):
+    """The `video` folder inside an album."""
+
+    def __init__(
+        self,
+        path: str,
+        environ: dict[str, Any],
+        client: ImmichClient,
+        size_cache: TTLCache,
+        api_key: str,
+        videos: Mapping[str, dict],
+    ) -> None:
+        super().__init__(path, environ)
+        self._client = client
+        self._size_cache = size_cache
+        self._api_key = api_key
+        self._videos = videos
+
+    def get_member_names(self) -> list[str]:
+        return sorted(self._videos)
+
+    def get_member(self, name: str):
+        asset = self._videos.get(name)
         if asset is None:
             return None
         return ImmichAsset(
@@ -350,8 +445,9 @@ class ImmichAsset(DAVNonCollection):
 
     Content comes from `?size=fullsize` for anything Immich itself doesn't
     consider web-supported (RAW, HEIC/HEIF, etc.), or from the asset's
-    original bytes otherwise -- see formats.py for exactly which is which,
-    and why that boundary has to match Immich's own classification exactly.
+    original bytes otherwise (always, for video) -- see formats.py for exactly
+    which is which, and why that boundary has to match Immich's own
+    classification exactly.
 
     Byte size is never guessed from metadata (`exifInfo.fileSizeInByte` is
     not the number Immich actually streams). It's learned only from a real
@@ -386,11 +482,8 @@ class ImmichAsset(DAVNonCollection):
         self._length_resolved = False
         self._length: int | None = None
 
-    def _use_fullsize(self) -> bool:
-        return not is_web_supported(self._asset.get("originalMimeType"))
-
     def get_content_type(self) -> str:
-        if self._use_fullsize():
+        if _use_fullsize(self._asset):
             return FULLSIZE_CONTENT_TYPE
         mimetype = self._asset.get("originalMimeType")
         return mimetype if isinstance(mimetype, str) else "application/octet-stream"
@@ -426,7 +519,7 @@ class ImmichAsset(DAVNonCollection):
         # before any response headers are sent, and nothing is cached.
         try:
             probe = self._client.fetch_asset_content(
-                self._api_key, asset_id, use_fullsize=self._use_fullsize(),
+                self._api_key, asset_id, use_fullsize=_use_fullsize(self._asset),
                 range_header="bytes=0-0",
             )
         except ImmichAuthError as exc:
@@ -466,6 +559,6 @@ class ImmichAsset(DAVNonCollection):
             self._client,
             self._api_key,
             self._asset["id"],
-            use_fullsize=self._use_fullsize(),
+            use_fullsize=_use_fullsize(self._asset),
             size_cache=self._size_cache,
         )

@@ -5,12 +5,13 @@ mountable network drive — built for browsing and pulling full-resolution
 photos into a desktop workflow (e.g. mounting on Windows for use with
 photo-book software), not as a general Immich client.
 
-Every file it serves is a web-safe image: JPEG/PNG/GIF/BMP/WebP/AVIF
+Every photo it serves is a web-safe image: JPEG/PNG/GIF/BMP/WebP/AVIF
 originals pass through untouched, and RAW/HEIC are served as Immich's
 full-resolution JPEG/WebP `fullsize` derivative — you never get a `.CR2` or
 `.HEIC` your software can't open.
 
-Photos only. Video is explicitly out of scope.
+An album that contains videos also gets a `video` subfolder holding them, served
+as the original files (no transcoding). Albums without videos have no such folder.
 
 ## Why this exists, and why it works the way it does
 
@@ -284,4 +285,4 @@ Point fail2ban / a CrowdSec log acquisition at the container logs and ban on
 
 ## What's deliberately not here
 
-- Video support.
+- Video transcoding. Videos are served exactly as uploaded, whatever the codec.
