@@ -13,13 +13,13 @@
       "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
     {
-      "description": "Auto-merge anything that passes CI (docker build + boot smoke test)",
+      "description": "Auto-merge anything that passes CI (docker build, boot smoke test and tests/e2e.py in the built image)",
       "matchPackageNames": ["*"],
       "automerge": true
     },
     {
-      "description": "Runtime deps and the Python base image: major bumps open a PR to review",
-      "matchManagers": ["pep621", "poetry", "dockerfile"],
+      "description": "Base images: major bumps open a PR to review",
+      "matchManagers": ["dockerfile"],
       "matchUpdateTypes": ["major"],
       "automerge": false
     },

@@ -76,6 +76,12 @@ jobs:
           echo "PROPFIND / -> HTTP $dav"
           case "$dav" in 000|"") echo "::error::wsgidav/cheroot did not respond to PROPFIND"; exit 1;; esac
 
+      # Browsing and downloads against a fake Immich, inside the image itself.
+      # Renovate automerges on the strength of this, so keep it covering
+      # everything the gateway serves.
+      - name: End-to-end test
+        run: docker run --rm -v "$PWD/tests:/tests:ro" --entrypoint python immich-webdav:smoke /tests/e2e.py
+
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
