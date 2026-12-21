@@ -8,19 +8,24 @@
   "minimumReleaseAge": "3 days",
   "packageRules": [
     {
+      "description": "Renovate loses the release date of digest updates before its final check, so they stay pending forever (renovatebot/renovate#45236). The 3-day wait is still applied earlier, when the update is looked up. Remove once fixed upstream.",
+      "matchUpdateTypes": ["digest", "pinDigest"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
       "description": "Auto-merge anything that passes CI (docker build + boot smoke test)",
       "matchPackageNames": ["*"],
       "automerge": true
     },
     {
       "description": "Runtime deps and the Python base image: major bumps open a PR to review",
-      "matchManagers": ["pep621", "dockerfile"],
+      "matchManagers": ["pep621", "poetry", "dockerfile"],
       "matchUpdateTypes": ["major"],
       "automerge": false
     },
     {
       "groupName": "python dependencies",
-      "matchManagers": ["pep621"]
+      "matchManagers": ["pep621", "poetry"]
     },
     {
       "groupName": "docker base image",
