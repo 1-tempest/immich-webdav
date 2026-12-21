@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import signal
+import threading
 
 from cheroot import wsgi
 from wsgidav.wsgidav_app import WsgiDAVApp
@@ -114,7 +115,9 @@ def run_webdav_server(settings: Settings | None = None) -> None:
     # so the `finally` runs and the size cache is flushed to disk.
     def _shutdown(signum, _frame):
         logger.info("Received signal %d, shutting down", signum)
-        server.stop()
+        # Not from here: this handler interrupts server.start() on the same
+        # thread, and stop() waits for that loop to finish -- a deadlock.
+        threading.Thread(target=server.stop, name="shutdown").start()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, _shutdown)
